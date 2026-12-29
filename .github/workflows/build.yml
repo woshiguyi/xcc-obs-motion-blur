@@ -1,0 +1,78 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate icons from logo
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pillow
+          python tools/make-icons.py
+
+      - name: Download dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = Join-Path $env:RUNNER_TEMP 'deps'
+          New-Item -ItemType Directory -Force $deps | Out-Null
+          function Get-Zip($url, $name) {
+            $zip = Join-Path $deps "$name.zip"
+            $dir = Join-Path $deps $name
+            Invoke-WebRequest -Uri $url -OutFile $zip
+            Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+            return $dir
+          }
+          $obsSrc = Get-Zip 'https://github.com/obsproject/obs-studio/archive/refs/tags/28.0.0.zip' 'obs-src'
+          $obsBin = Get-Zip 'https://github.com/obsproject/obs-studio/releases/download/28.0.0/OBS-Studio-28.0-Full-x64.zip' 'obs-bin'
+          $qt = Get-Zip 'https://github.com/obsproject/obs-deps/releases/download/2022-08-02/windows-deps-qt6-2022-08-02-x64.zip' 'qt6'
+          $wvZip = Join-Path $deps 'webview2.zip'
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4314.35/microsoft.web.webview2.1.0.4314.35.nupkg' -OutFile $wvZip
+          $wv = Join-Path $deps 'webview2'
+          Expand-Archive -LiteralPath $wvZip -DestinationPath $wv -Force
+          $hdr = Get-ChildItem -LiteralPath $obsSrc -Recurse -Filter 'obs-module.h' | Where-Object { $_.Directory.Name -eq 'libobs' } | Select-Object -First 1
+          if (-not $hdr) { throw 'obs-module.h not found' }
+          $obsSourceDir = $hdr.Directory.Parent.FullName
+          $obsDll = Get-ChildItem -LiteralPath $obsBin -Recurse -Filter 'obs.dll' | Where-Object { $_.FullName -match 'bin\\64bit\\obs\.dll$' } | Select-Object -First 1
+          if (-not $obsDll) { throw 'obs.dll not found' }
+          $qtLib = Get-ChildItem -LiteralPath $qt -Recurse -Filter 'Qt6Core.lib' | Where-Object { $_.Directory.Name -eq 'lib' } | Select-Object -First 1
+          if (-not $qtLib) { throw 'Qt6Core.lib not found' }
+          $qtDir = $qtLib.Directory.Parent.FullName
+          if (-not (Test-Path (Join-Path $wv 'build\native\include\WebView2.h'))) { throw 'WebView2.h not found' }
+          "OBS_SOURCE_DIR=$obsSourceDir" >> $env:GITHUB_ENV
+          "OBS_DLL=$($obsDll.FullName)" >> $env:GITHUB_ENV
+          "QT6_DEPS_DIR=$qtDir" >> $env:GITHUB_ENV
+          "WEBVIEW2_DIR=$wv" >> $env:GITHUB_ENV
+
+      - name: Build plugin + installer and package zip
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File tools\build.ps1 -ObsDll $env:OBS_DLL -ObsSourceDir $env:OBS_SOURCE_DIR -Qt6DepsDir $env:QT6_DEPS_DIR -WebView2Dir $env:WEBVIEW2_DIR -Zip
+
+      - name: Verify outputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem -LiteralPath portable -Filter '*.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'no zip produced' }
+          $setup = Get-ChildItem -LiteralPath portable -Recurse -Filter '*-Setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'setup exe not produced' }
+          Write-Host "zip: $($zip.FullName)"
+          Write-Host "setup: $($setup.FullName)"
+
+      - name: Upload installer zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiangchu-obs-motion-blur
+          path: portable/*.zip
+          if-no-files-found: error
