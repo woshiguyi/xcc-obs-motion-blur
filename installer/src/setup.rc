@@ -1,0 +1,38 @@
+#pragma code_page(65001)
+#include <winres.h>
+#include "resource.h"
+
+IDI_APP ICON "app.ico"
+1 RT_MANIFEST "setup.manifest"
+
+IDR_UI_INDEX RCDATA "../ui/index.html"
+IDR_UI_APP RCDATA "../ui/app.js"
+IDR_UI_XCC_240 RCDATA "../ui/assets/logo-xcc-240.png"
+IDR_UI_XCC_480 RCDATA "../ui/assets/logo-xcc-480.png"
+IDR_UI_XCCDONE_180 RCDATA "../ui/assets/logo-xcc-180.png"
+IDR_UI_XCCDONE_360 RCDATA "../ui/assets/logo-xcc-360.png"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,2,4,0
+ PRODUCTVERSION 0,2,4,0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "CompanyName", "相处 (XCC)"
+      VALUE "FileDescription", "相处OBS实时动态模糊 安装程序"
+      VALUE "FileVersion", "0.2.4"
+      VALUE "ProductName", "相处OBS实时动态模糊"
+      VALUE "ProductVersion", "0.2.4"
+      VALUE "OriginalFilename", "相处OBS实时动态模糊-Setup.exe"
+      VALUE "LegalCopyright", "GPL-2.0-or-later; original (C) 少萝电竞, modified by 相处"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x804, 1200
+  END
+END
