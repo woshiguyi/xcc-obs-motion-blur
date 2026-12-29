@@ -1,4 +1,4 @@
-# 相处 开源免费版：编译 xcc-obs-motion-blur.dll 和 相处OBS实时动态模糊-Setup.exe 并整理发布文件夹。
+﻿# 相处 开源免费版：编译 xcc-obs-motion-blur.dll 和 相处OBS实时动态模糊-Setup.exe 并整理发布文件夹。
 # 没有卡密验证；着色器 flow-blur.effect 以明文随插件发布。
 #   powershell -ExecutionPolicy Bypass -File tools\build.ps1 [-ObsDll <obs.dll>] [-CMake <cmake.exe>] [-Zip]
 # Output: portable\相处OBS实时动态模糊-<version>-开源版\  相处OBS实时动态模糊-Setup.exe (plugin and guide packed inside)
