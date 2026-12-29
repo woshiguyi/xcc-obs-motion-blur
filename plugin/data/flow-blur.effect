@@ -1,0 +1,453 @@
+// Optical-flow motion blur (xcc-obs-motion-blur).
+// Flow is stored in full-resolution pixels: the motion from the previous frame
+// to the current one, so a point at p - flow last frame is at p now.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d cur_tex;
+uniform texture2d prev_tex;
+uniform texture2d flow_tex;
+uniform texture2d hist_tex;   // last frame's final flow (base level, full-res pixels)
+uniform texture2d diff_tex;   // 1x1: mean luma difference to last frame (coarsest level)
+
+uniform float2 src_texel;   // LumaFromColor: tap spread in uv
+uniform float2 texel;       // 1 / size of the level being written
+uniform float2 flow_texel;  // 1 / size of flow_tex (coarser level)
+uniform float level_scale;  // level pixels per full-resolution pixel
+uniform int radius;         // search radius in level pixels
+uniform float use_prior;    // 1 when flow_tex holds the coarser level's flow
+uniform float use_hist;     // 1 when hist_tex holds last frame's flow
+uniform float zero_margin;  // base level: how much better than "no motion" a vector must match (relative)
+uniform float min_contrast; // base level: patches flatter than this cannot be measured
+uniform float2 coarse_size; // FrameDiff: size of the coarsest level
+uniform float temporal;     // weight of last frame's flow in the final flow
+
+uniform float2 full_size;
+uniform float strength;
+uniform float max_len;
+uniform float threshold;
+uniform int samples;
+uniform float edge_protect;
+uniform float show_vectors;
+
+sampler_state pointClamp {
+	Filter   = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state linearClamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = v_in.uv;
+	return vert_out;
+}
+
+/* ---- luma pyramid ------------------------------------------------------- */
+
+float luma_of(float3 c)
+{
+	return dot(c, float3(0.299, 0.587, 0.114));
+}
+
+float4 PSLumaFromColor(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float3 a = image.SampleLevel(linearClamp, uv + float2(-src_texel.x, -src_texel.y), 0).rgb;
+	float3 b = image.SampleLevel(linearClamp, uv + float2( src_texel.x, -src_texel.y), 0).rgb;
+	float3 c = image.SampleLevel(linearClamp, uv + float2(-src_texel.x,  src_texel.y), 0).rgb;
+	float3 d = image.SampleLevel(linearClamp, uv + float2( src_texel.x,  src_texel.y), 0).rgb;
+	float l = luma_of((a + b + c + d) * 0.25);
+	return float4(l, l, l, 1.0);
+}
+
+float4 PSLumaDown(VertData v_in) : TARGET
+{
+	float l = image.SampleLevel(linearClamp, v_in.uv, 0).r;
+	return float4(l, l, l, 1.0);
+}
+
+/* ---- block matching ----------------------------------------------------- */
+
+// Sum of absolute luma differences over a 3x3 patch (stride 2 level pixels,
+// so it spans 5x5), current frame at uv against the previous frame at
+// uv - d. d is in level pixels.
+float patch_cost(float2 uv, float2 d)
+{
+	float s = 0.0;
+	float2 back = d * texel;
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			float2 o = float2(float(x), float(y)) * texel * 2.0;
+			float c = cur_tex.SampleLevel(linearClamp, uv + o, 0).r;
+			float p = prev_tex.SampleLevel(linearClamp, uv + o - back, 0).r;
+			s += abs(c - p);
+		}
+	}
+	return s;
+}
+
+// Same as patch_cost over a 7x7 patch (stride 1.5): far less affected by
+// noise, used for the final "is this really motion?" decision.
+float verify_cost(float2 uv, float2 d)
+{
+	float s = 0.0;
+	float2 back = d * texel;
+	for (int y = -3; y <= 3; y++) {
+		for (int x = -3; x <= 3; x++) {
+			float2 o = float2(float(x), float(y)) * texel * 1.5;
+			float c = cur_tex.SampleLevel(linearClamp, uv + o, 0).r;
+			float p = prev_tex.SampleLevel(linearClamp, uv + o - back, 0).r;
+			s += abs(c - p);
+		}
+	}
+	return s;
+}
+
+float4 PSEstimate(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+
+	float2 best = float2(0.0, 0.0);
+	float zero_cost = patch_cost(uv, best);
+	float best_cost = zero_cost;
+
+	// The coarser level's motion here and at its four neighbours.
+	if (use_prior > 0.5) {
+		for (int k = 0; k < 5; k++) {
+			float2 off = float2(0.0, 0.0);
+			if (k == 1) off = float2(-1.0, 0.0);
+			if (k == 2) off = float2( 1.0, 0.0);
+			if (k == 3) off = float2(0.0, -1.0);
+			if (k == 4) off = float2(0.0,  1.0);
+			float2 cand = flow_tex.SampleLevel(pointClamp, uv + off * flow_texel, 0).xy * level_scale;
+			float cost = patch_cost(uv, cand) * (k == 0 ? 1.0 : 1.02);
+			if (cost < best_cost) {
+				best_cost = cost;
+				best = cand;
+			}
+		}
+	}
+	// Last frame's motion here: camera turns are continuous, so this keeps
+	// fast flicks locked even beyond the search range.
+	if (use_hist > 0.5) {
+		float2 cand = hist_tex.SampleLevel(linearClamp, uv, 0).xy * level_scale;
+		float cost = patch_cost(uv, cand) * 1.01;
+		if (cost < best_cost) {
+			best_cost = cost;
+			best = cand;
+		}
+	}
+
+	float2 center = best;
+	for (int y = -radius; y <= radius; y++) {
+		for (int x = -radius; x <= radius; x++) {
+			if (x == 0 && y == 0)
+				continue;
+			float2 d = center + float2(float(x), float(y));
+			float cost = patch_cost(uv, d) * (1.0 + 0.02 * float(abs(x) + abs(y)));
+			if (cost < best_cost) {
+				best_cost = cost;
+				best = d;
+			}
+		}
+	}
+
+	// Final decision on the base level (zero_margin > 0). Output .z is the
+	// confidence: 1 = measured (moving, or definitely still), 0 = cannot tell
+	// (flat area); PSSmooth fills "cannot tell" from the neighbours.
+	//  - Flat patch (sky, wall, ground): nothing to measure on -> 0, unknown.
+	//  - Otherwise a vector only counts as motion when it explains a large
+	//    7x7 patch clearly better than "no motion". Among a dozen candidates
+	//    one always matches capture noise a little better than zero on the
+	//    small search patch; without this check still areas get random
+	//    vectors that change every frame: the wobbly "jelly" look.
+	// Coarser levels skip this (zero_margin = 0): motion there is often below
+	// one pixel and has to survive to be refined further down.
+	float confidence = 1.0;
+	if (zero_margin > 0.0) {
+		float mean = 0.0;
+		for (int ty = -2; ty <= 2; ty++)
+			for (int tx = -2; tx <= 2; tx++)
+				mean += cur_tex.SampleLevel(linearClamp, uv + float2(float(tx), float(ty)) * texel * 1.5, 0).r;
+		mean = mean / 25.0;
+		float contrast = 0.0;
+		for (int cy = -2; cy <= 2; cy++)
+			for (int cx = -2; cx <= 2; cx++)
+				contrast += abs(cur_tex.SampleLevel(linearClamp, uv + float2(float(cx), float(cy)) * texel * 1.5, 0).r - mean);
+		contrast = contrast / 25.0;
+		if (contrast < min_contrast) {
+			best = float2(0.0, 0.0);
+			confidence = 0.0;
+		} else if (dot(best, best) > 0.0) {
+			float vz = verify_cost(uv, float2(0.0, 0.0));
+			float vb = verify_cost(uv, best);
+			if ((vz - vb) / max(vz, 0.0001) < zero_margin)
+				best = float2(0.0, 0.0);
+		}
+	}
+
+	// Sub-pixel refinement (parabola through the neighbours on each axis).
+	// On the base level "no motion" stays exactly zero.
+	if (zero_margin <= 0.0 || dot(best, best) > 0.0) {
+		float c0 = patch_cost(uv, best);
+		float cx0 = patch_cost(uv, best - float2(1.0, 0.0));
+		float cx1 = patch_cost(uv, best + float2(1.0, 0.0));
+		float cy0 = patch_cost(uv, best - float2(0.0, 1.0));
+		float cy1 = patch_cost(uv, best + float2(0.0, 1.0));
+		float dx = cx0 + cx1 - 2.0 * c0;
+		float dy = cy0 + cy1 - 2.0 * c0;
+		float sx = 0.0;
+		float sy = 0.0;
+		if (dx > 0.00001)
+			sx = clamp(0.5 * (cx0 - cx1) / dx, -0.5, 0.5);
+		if (dy > 0.00001)
+			sy = clamp(0.5 * (cy0 - cy1) / dy, -0.5, 0.5);
+		best = best + float2(sx, sy);
+	}
+
+	return float4(best / level_scale, confidence, 1.0);
+}
+
+// 3x3 vector median: the neighbour closest (in total) to all the others.
+// Removes isolated wrong matches without blurring motion edges.
+float4 PSMedian(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float3 best = flow_tex.SampleLevel(pointClamp, uv, 0).xyz;
+	float best_sum = 1000000.0;
+	for (int iy = -1; iy <= 1; iy++) {
+		for (int ix = -1; ix <= 1; ix++) {
+			float3 fi = flow_tex.SampleLevel(pointClamp, uv + float2(float(ix), float(iy)) * texel, 0).xyz;
+			float s = 0.0;
+			for (int jy = -1; jy <= 1; jy++) {
+				for (int jx = -1; jx <= 1; jx++) {
+					float2 fj = flow_tex.SampleLevel(pointClamp, uv + float2(float(jx), float(jy)) * texel, 0).xy;
+					s += length(fi.xy - fj);
+				}
+			}
+			if (s < best_sum) {
+				best_sum = s;
+				best = fi;
+			}
+		}
+	}
+	// .z carries the confidence of the chosen vector (see PSEstimate)
+	return float4(best, 1.0);
+}
+
+// Edge-aware smoothing of the base-level flow (joint bilateral, 5x5 at stride
+// 2): neighbours of similar brightness are averaged, so motion is even inside
+// a surface and stays sharp at its outline. Removes the blocky, torn look of
+// raw block matching. Neighbours whose motion could not be measured (flat,
+// confidence 0) barely count, so flat patches inside a moving area take the
+// motion around them instead of staying unblurred. cur_tex is the base-level
+// luma.
+float4 PSSmooth(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float lc = cur_tex.SampleLevel(pointClamp, uv, 0).r;
+	float2 acc = float2(0.0, 0.0);
+	float ws = 0.0;
+	for (int y = -2; y <= 2; y++) {
+		for (int x = -2; x <= 2; x++) {
+			float2 o = float2(float(x), float(y)) * texel * 2.0;
+			float l = cur_tex.SampleLevel(pointClamp, uv + o, 0).r;
+			float3 f = flow_tex.SampleLevel(pointClamp, uv + o, 0).xyz;
+			float dl = (l - lc) / 0.06;
+			float w = exp(-dl * dl - float(x * x + y * y) / 4.5) * (0.02 + f.z);
+			acc += f.xy * w;
+			ws += w;
+		}
+	}
+	return float4(acc / ws, 1.0, 1.0);
+}
+
+// Mean luma difference between this frame and the last one at the coarsest
+// level (1x1 output). Exactly zero when the source repeated a frame (capture
+// cards do that now and then).
+float4 PSFrameDiff(VertData v_in) : TARGET
+{
+	float s = 0.0;
+	for (int y = 0; y < 64; y++) {
+		if (float(y) >= coarse_size.y)
+			break;
+		for (int x = 0; x < 160; x++) {
+			if (float(x) >= coarse_size.x)
+				break;
+			float2 uv = (float2(float(x), float(y)) + 0.5) / coarse_size;
+			s += abs(cur_tex.SampleLevel(pointClamp, uv, 0).r - prev_tex.SampleLevel(pointClamp, uv, 0).r);
+		}
+	}
+	float m = s / max(coarse_size.x * coarse_size.y, 1.0);
+	return float4(m, m, m, 1.0);
+}
+
+// Final flow: blended with last frame's so blur length and direction do not
+// jump from frame to frame. .z counts consecutive repeated source frames.
+// One or two repeats (a capture card skipping a beat) keep last frame's flow,
+// otherwise the blur would switch off for that frame; from the third repeat on
+// the picture has stopped (pause, loading, menu) and the flow goes to zero,
+// so a frozen picture is not left blurred.
+float4 PSTemporal(VertData v_in) : TARGET
+{
+	float2 now = flow_tex.SampleLevel(pointClamp, v_in.uv, 0).xy;
+	if (use_hist < 0.5)
+		return float4(now, 0.0, 1.0);
+	float3 old = hist_tex.SampleLevel(pointClamp, v_in.uv, 0).xyz;
+	float diff = diff_tex.SampleLevel(pointClamp, float2(0.5, 0.5), 0).r;
+	if (diff < 0.00002) {
+		float repeats = old.z + 1.0;
+		if (repeats > 2.5)
+			return float4(0.0, 0.0, repeats, 1.0);
+		return float4(old.xy, repeats, 1.0);
+	}
+	return float4(lerp(now, old.xy, temporal), 0.0, 1.0);
+}
+
+/* ---- motion blur -------------------------------------------------------- */
+
+float3 hue_rgb(float h)
+{
+	float r = abs(h * 6.0 - 3.0) - 1.0;
+	float g = 2.0 - abs(h * 6.0 - 2.0);
+	float b = 2.0 - abs(h * 6.0 - 4.0);
+	return saturate(float3(r, g, b));
+}
+
+float4 PSBlur(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float4 base = image.SampleLevel(pointClamp, uv, 0);
+	float2 vel = flow_tex.SampleLevel(linearClamp, uv, 0).xy * strength;
+	float len = length(vel);
+	if (len > max_len) {
+		vel = vel * (max_len / len);
+		len = max_len;
+	}
+
+	// Soft start above the threshold so slow drift does not flicker on/off.
+	float amount = saturate((len - threshold) / max(threshold, 0.5));
+	float4 result = base;
+	if (amount > 0.0) {
+		float2 span = vel / full_size;
+		float vv = max(dot(vel, vel), 0.0001);
+		// About one sample per pixel of trail, up to the "samples" setting;
+		// a per-pixel offset turns what is left of the stepping into fine
+		// noise instead of visible copies.
+		int n = int(min(float(samples), max(4.0, ceil(len))));
+		float2 pix = uv * full_size;
+		float jitter = frac(52.9829189 * frac(dot(pix, float2(0.06711056, 0.00583715))));
+		float4 acc = base;
+		float wsum = 1.0;
+		for (int i = 0; i < 64; i++) {
+			if (i >= n)
+				break;
+			// centred on the current frame: t in [-0.5, 0.5]
+			float t = (float(i) + jitter) / float(n) - 0.5;
+			float2 suv = uv + span * t;
+			float4 c = image.SampleLevel(linearClamp, suv, 0);
+			float2 sv = flow_tex.SampleLevel(linearClamp, suv, 0).xy * strength;
+			// Edge protection: a sample that does not move with this pixel
+			// (static HUD, background behind a moving object) counts less.
+			float follow = saturate(dot(sv, vel) / vv);
+			float w = lerp(1.0, follow, edge_protect);
+			acc += c * w;
+			wsum += w;
+		}
+		result = lerp(base, acc / wsum, amount);
+	}
+
+	if (show_vectors > 0.5) {
+		float h = atan2(vel.y, vel.x) / 6.2831853 + 0.5;
+		float m = saturate(len / max(max_len * 0.25, 1.0));
+		result.rgb = lerp(result.rgb * 0.3, hue_rgb(h), m);
+	}
+	return result;
+}
+
+/* ---- techniques --------------------------------------------------------- */
+
+technique LumaFromColor
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLumaFromColor(v_in);
+	}
+}
+
+technique LumaDown
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLumaDown(v_in);
+	}
+}
+
+technique Estimate
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSEstimate(v_in);
+	}
+}
+
+technique Median
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSMedian(v_in);
+	}
+}
+
+technique Smooth
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSSmooth(v_in);
+	}
+}
+
+technique FrameDiff
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSFrameDiff(v_in);
+	}
+}
+
+technique Temporal
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSTemporal(v_in);
+	}
+}
+
+technique Blur
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBlur(v_in);
+	}
+}
