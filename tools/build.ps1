@@ -1,4 +1,4 @@
-﻿# 相处 开源免费版：编译 xcc-obs-motion-blur.dll 和 相处OBS实时动态模糊-Setup.exe 并整理发布文件夹。
+# 相处 开源免费版：编译 xcc-obs-motion-blur.dll 和 相处OBS实时动态模糊-Setup.exe 并整理发布文件夹。
 # 没有卡密验证；着色器 flow-blur.effect 以明文随插件发布。
 #   powershell -ExecutionPolicy Bypass -File tools\build.ps1 [-ObsDll <obs.dll>] [-CMake <cmake.exe>] [-Zip]
 # Output: portable\相处OBS实时动态模糊-<version>-开源版\  相处OBS实时动态模糊-Setup.exe (plugin and guide packed inside)
@@ -23,6 +23,10 @@ if (-not (Get-Command $CMake -ErrorAction SilentlyContinue) -and -not (Test-Path
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$vsVer = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+$vsMajor = [int]($vsVer.Split('.')[0])
+$generator = switch ($vsMajor) { 17 { 'Visual Studio 17 2022' } 18 { 'Visual Studio 18 2026' } default { "Visual Studio $vsMajor" } }
+Write-Host "VS $vsVer -> generator $generator"
 Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
 
@@ -39,7 +43,7 @@ $obsLib = Join-Path $build 'obs.lib'
 & lib /nologo /machine:x64 "/def:$def" "/out:$obsLib"
 if ($LASTEXITCODE -or -not (Test-Path $obsLib)) { throw 'lib.exe could not make obs.lib' }
 
-$pluginArgs = @('-S', (Join-Path $root 'plugin'), '-B', $build, '-G', 'Visual Studio 17 2022', '-A', 'x64', "-DOBS_IMPORT_LIB=$obsLib")
+$pluginArgs = @('-S', (Join-Path $root 'plugin'), '-B', $build, '-G', $generator, '-A', 'x64', "-DOBS_IMPORT_LIB=$obsLib")
 if ($ObsSourceDir) { $pluginArgs += "-DOBS_SOURCE_DIR=$ObsSourceDir" }
 if ($Qt6DepsDir) { $pluginArgs += "-DQT6_DEPS_DIR=$Qt6DepsDir" }
 & $CMake @pluginArgs
@@ -49,7 +53,7 @@ if ($LASTEXITCODE) { throw 'build failed' }
 
 # installer (WebView2; UI from installer\ui embedded as resources)
 $setupBuild = Join-Path $root 'build-installer'
-$setupArgs = @('-S', (Join-Path $root 'installer'), '-B', $setupBuild, '-G', 'Visual Studio 17 2022', '-A', 'x64')
+$setupArgs = @('-S', (Join-Path $root 'installer'), '-B', $setupBuild, '-G', $generator, '-A', 'x64')
 if ($WebView2Dir) { $setupArgs += "-DWEBVIEW2_DIR=$WebView2Dir" }
 & $CMake @setupArgs
 if ($LASTEXITCODE) { throw 'installer configure failed' }
