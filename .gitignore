@@ -1,2 +1,5 @@
-portable/
 build/
+build-installer/
+portable/
+*.user
+.vs/
